@@ -1,29 +1,61 @@
 # yandex-wiki-mcp
 
-MCP-сервер для работы с [Yandex Wiki API](https://wiki.yandex.ru/). Позволяет ИИ-ассистентам (Cursor, Claude Desktop и др.) создавать, читать и обновлять страницы Яндекс Вики.
+MCP-сервер для работы с [Yandex Wiki API](https://wiki.yandex.ru/). Позволяет ИИ-ассистентам (Cursor, Claude Desktop и др.) создавать, читать, редактировать страницы, управлять комментариями, файлами и динамическими таблицами.
 
-## Возможности
+## Инструменты — 23 штуки
+
+### Чтение страниц
 
 | Инструмент | Описание |
 |---|---|
-| `wiki_get_page` | Получить метаданные страницы по slug |
-| `wiki_get_page_by_id` | Получить метаданные страницы по ID |
-| `wiki_get_page_content` | Получить Markdown-содержимое страницы |
-| `wiki_navigate` | Проверить существование страницы |
-| `wiki_list_subpages` | Список дочерних страниц |
+| `wiki_navigate` | Проверить существование страницы по slug, получить ID |
+| `wiki_get_page` | Метаданные страницы по slug |
+| `wiki_get_page_by_id` | Метаданные страницы по числовому ID |
+| `wiki_get_page_content` | Markdown-содержимое страницы (только для legacy-страниц) |
+| `wiki_list_subpages` | Список дочерних страниц по slug родителя |
+| `wiki_search_pages` | Поиск страниц по тексту или заголовку |
+| `wiki_get_page_history` | История правок страницы |
+
+### Редактирование страниц
+
+| Инструмент | Описание |
+|---|---|
 | `wiki_create_page` | Создать новую страницу (YFM/Markdown) |
-| `wiki_update_page` | Обновить содержимое страницы |
+| `wiki_update_page` | Заменить содержимое страницы |
 | `wiki_append_content` | Дописать контент в начало или конец страницы |
-| `wiki_move_page` | Переместить/переименовать страницу |
+| `wiki_move_page` | Переместить / переименовать страницу (новый slug) |
 | `wiki_copy_page` | Скопировать страницу |
 | `wiki_delete_page` | Удалить страницу |
-| `wiki_get_page_grids` | Получить динамические таблицы страницы |
-| `wiki_get_grid_data` | Получить содержимое таблицы |
+
+### Комментарии
+
+| Инструмент | Описание |
+|---|---|
+| `wiki_get_comments` | Список всех комментариев на странице |
+| `wiki_add_comment` | Добавить комментарий к странице |
+
+### Файлы и подписчики
+
+| Инструмент | Описание |
+|---|---|
+| `wiki_get_files` | Список файлов, прикреплённых к странице |
+| `wiki_upload_file` | Загрузить файл как вложение к странице |
+| `wiki_get_watchers` | Список пользователей, подписанных на страницу |
+
+### Динамические таблицы (Грид)
+
+| Инструмент | Описание |
+|---|---|
+| `wiki_get_page_grids` | Список динамических таблиц на странице |
+| `wiki_get_grid_data` | Содержимое таблицы (столбцы и строки) |
+| `wiki_create_grid` | Создать новую динамическую таблицу |
+| `wiki_add_grid_row` | Добавить строку в таблицу |
+| `wiki_update_grid_row` | Изменить строку в таблице |
 
 ## Установка
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/yandex-wiki-mcp.git
+git clone https://github.com/in5pirer/yandex-wiki-mcp.git
 cd yandex-wiki-mcp
 pip install -r requirements.txt
 cp .env.example .env
@@ -68,10 +100,9 @@ YANDEX_WIKI_ORG_TYPE=cloud   # cloud или 360
 
 ## Известные ограничения
 
-| Проблема | Статус |
+| Проблема | Пояснение |
 |---|---|
-| `wiki_get_page_content` не работает для `wysiwyg`-страниц | Ограничение Yandex API |
-| `wiki_list_subpages` требует корректного `parentId` | Используйте `wiki_navigate` для проверки slug |
+| `wiki_get_page_content` не работает для wysiwyg-страниц | Ограничение Yandex API — используйте `wiki_update_page` для перезаписи |
 | После изменения кода нужен перезапуск Cursor | Ограничение FastMCP stdio transport |
 
 ## YFM (Yandex Flavored Markdown)
@@ -86,6 +117,18 @@ YANDEX_WIKI_ORG_TYPE=cloud   # cloud или 360
 {% cut "Скрытый раздел" %}
 Содержимое
 {% endcut %}
+
+{% list tabs %}
+
+- Вкладка 1
+
+  Содержимое вкладки 1
+
+- Вкладка 2
+
+  Содержимое вкладки 2
+
+{% endlist %}
 ```
 
 ## Лицензия
