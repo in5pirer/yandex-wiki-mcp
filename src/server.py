@@ -15,12 +15,13 @@ TOKEN = os.getenv("YANDEX_WIKI_TOKEN")
 ORG_ID = os.getenv("YANDEX_WIKI_ORG_ID")
 ORG_TYPE = os.getenv("YANDEX_WIKI_ORG_TYPE", "cloud")  # "cloud" or "360"
 
+CHUNK_SIZE = 5 * 1024 * 1024  # 5 MB — minimum chunk for upload sessions
+
 mcp = FastMCP("yandex-wiki")
 
 HINTS = {
     "page_type": "Hint: use page_type='wysiwyg' for new pages",
     "mutually exclusive": "Hint: append-content requires body={'location': 'bottom'}",
-    "NOT_FOUND": "Hint: wysiwyg pages do not expose markdown content via API — use wiki_update_page to overwrite",
 }
 
 
@@ -43,6 +44,23 @@ def _req(method: str, path: str, retries: int = 3, **kwargs) -> dict:
             except Exception:
                 data = resp.text
             return {"status": resp.status_code, "data": data}
+        except requests.exceptions.Timeout:
+            if attempt == retries - 1:
+                return {"status": 0, "data": {"error": "Request timed out after retries"}}
+            time.sleep(2 ** attempt)
+        except requests.exceptions.ConnectionError as e:
+            if attempt == retries - 1:
+                return {"status": 0, "data": {"error": f"Connection error: {e}"}}
+            time.sleep(2 ** attempt)
+
+
+def _req_raw(method: str, path: str, retries: int = 3, **kwargs) -> requests.Response | dict:
+    """Like _req but returns the raw Response object for binary downloads."""
+    url = f"{WIKI_API}{path}"
+    for attempt in range(retries):
+        try:
+            resp = requests.request(method, url, headers=_headers(), timeout=60, stream=True, **kwargs)
+            return resp
         except requests.exceptions.Timeout:
             if attempt == retries - 1:
                 return {"status": 0, "data": {"error": "Request timed out after retries"}}
@@ -148,95 +166,132 @@ def wiki_get_page_by_id(page_id: int) -> str:
 @mcp.tool()
 def wiki_get_page_content(page_id: int) -> str:
     """
-    Get the Markdown source content of a Yandex Wiki page.
-    NOTE: Works only for legacy wiki-markup pages. WYSIWYG pages return NOT_FOUND —
-    their content can only be replaced via wiki_update_page, not read via API.
+    Get the content of a Yandex Wiki page.
+    Works for both wysiwyg and legacy pages via the fields=content query parameter.
 
     Args:
         page_id: Numeric page ID (obtained from wiki_get_page)
 
     Returns:
-        Markdown content of the page, or hint if wysiwyg page
+        Page content as a string (may be None if the page has no content)
     """
-    result = _req("GET", f"/pages/{page_id}/content")
+    result = _req("GET", f"/pages/{page_id}", params={"fields": "content"})
     if result["status"] == 200:
         d = result["data"]
-        content = d.get("content") if isinstance(d, dict) else d
-        return json.dumps({"page_id": page_id, "content": content}, ensure_ascii=False, indent=2)
-    if result["status"] == 404:
-        return json.dumps({
-            "page_id": page_id,
-            "content": None,
-            "note": "WYSIWYG page — markdown content not available via API. Use wiki_update_page to overwrite content.",
-        }, ensure_ascii=False, indent=2)
+        return json.dumps({"page_id": page_id, "content": d.get("content")}, ensure_ascii=False, indent=2)
     return _err(result, f"wiki_get_page_content id={page_id}")
 
 
 @mcp.tool()
-def wiki_list_subpages(parent_slug: str) -> str:
+def wiki_get_descendants(page_id: int, include_self: bool = False, page_size: int = 50) -> str:
     """
-    List direct subpages (children) of a Yandex Wiki page by parent slug.
+    Get all descendant pages (all levels, not just direct children) of a Wiki page by ID.
+    Uses cursor-based pagination. Returns pages accessible to the current user.
 
     Args:
-        parent_slug: Slug of the parent page, e.g. "homepage/roznichnyjj-magazin"
+        page_id: Numeric page ID of the parent page
+        include_self: Include the parent page itself in results (default False)
+        page_size: Number of results per page (1-100, default 50)
 
     Returns:
-        List of child pages with id, slug, title, url
+        List of descendant pages with id, slug, and pagination cursors
     """
-    parent = _req("GET", "/pages", params={"slug": parent_slug})
-    if parent["status"] != 200:
-        return _err(parent, f"wiki_list_subpages parent_slug={parent_slug}")
-    parent_id = parent["data"].get("id")
-    result = _req("GET", "/pages", params={"parentId": parent_id})
-    if result["status"] == 200:
+    params = {"include_self": str(include_self).lower(), "page_size": page_size}
+    all_results = []
+    cursor = None
+
+    while True:
+        if cursor:
+            params["cursor"] = cursor
+        result = _req("GET", f"/pages/{page_id}/descendants", params=params)
+        if result["status"] != 200:
+            return _err(result, f"wiki_get_descendants id={page_id}")
         d = result["data"]
-        pages = d if isinstance(d, list) else d.get("pages", d.get("items", [d] if isinstance(d, dict) and d.get("id") else []))
-        items = [
-            {
-                "id": p.get("id"),
-                "slug": p.get("slug"),
-                "title": p.get("title"),
-                "page_type": p.get("page_type"),
-                "url": f"https://wiki.yandex.ru/{p.get('slug', '')}",
-            }
-            for p in (pages if isinstance(pages, list) else [])
-        ]
-        return json.dumps({"parent_slug": parent_slug, "parent_id": parent_id, "count": len(items), "pages": items}, ensure_ascii=False, indent=2)
-    return _err(result, f"wiki_list_subpages parent_id={parent_id}")
+        pages = d.get("results", [])
+        all_results.extend(pages)
+        cursor = d.get("next_cursor")
+        if not cursor or len(all_results) >= 500:
+            break
+
+    return json.dumps({
+        "page_id": page_id,
+        "count": len(all_results),
+        "pages": all_results,
+    }, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def wiki_get_descendants_by_slug(slug: str, include_self: bool = False, page_size: int = 50) -> str:
+    """
+    Get all descendant pages (all levels) of a Wiki page by its slug.
+    Convenient alternative to wiki_get_descendants when you don't know the page ID.
+
+    Args:
+        slug: Page path of the parent, e.g. "homepage/roznichnyjj-magazin"
+        include_self: Include the parent page itself in results (default False)
+        page_size: Number of results per page (1-100, default 50)
+
+    Returns:
+        List of descendant pages with id, slug, and pagination cursors
+    """
+    params = {"slug": slug, "include_self": str(include_self).lower(), "page_size": page_size}
+    all_results = []
+    cursor = None
+
+    while True:
+        if cursor:
+            params["cursor"] = cursor
+        result = _req("GET", "/pages/descendants", params=params)
+        if result["status"] != 200:
+            return _err(result, f"wiki_get_descendants_by_slug slug={slug}")
+        d = result["data"]
+        pages = d.get("results", [])
+        all_results.extend(pages)
+        cursor = d.get("next_cursor")
+        if not cursor or len(all_results) >= 500:
+            break
+
+    return json.dumps({
+        "slug": slug,
+        "count": len(all_results),
+        "pages": all_results,
+    }, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
 def wiki_search_pages(query: str, limit: int = 20) -> str:
     """
-    Search Yandex Wiki pages by title or content text.
+    Look up a Yandex Wiki page by its exact slug.
+    Note: Yandex Wiki API does not support full-text search.
+    For browsing a section use wiki_get_descendants_by_slug; for exact slug lookup use wiki_navigate.
 
     Args:
-        query: Search query string
-        limit: Maximum number of results (default 20)
+        query: Exact page slug, e.g. "homepage/section/page-name"
+        limit: Ignored (kept for compatibility)
 
     Returns:
-        List of matching pages with id, slug, title, url
+        Page metadata if found, or empty result with a note
     """
-    result = _req("GET", "/pages", params={"search": query, "limit": limit})
+    result = _req("GET", "/pages", params={"slug": query})
     if result["status"] == 200:
         d = result["data"]
-        if isinstance(d, dict) and d.get("id"):
-            pages = [d]
-        elif isinstance(d, list):
-            pages = d
-        else:
-            pages = d.get("pages", d.get("items", []))
-        items = [
-            {
-                "id": p.get("id"),
-                "slug": p.get("slug"),
-                "title": p.get("title"),
-                "url": f"https://wiki.yandex.ru/{p.get('slug', '')}",
-            }
-            for p in pages
-        ]
-        return json.dumps({"query": query, "count": len(items), "pages": items}, ensure_ascii=False, indent=2)
-    return _err(result, f"wiki_search_pages query={query}")
+        return json.dumps({
+            "query": query,
+            "count": 1,
+            "pages": [{
+                "id": d.get("id"),
+                "slug": d.get("slug"),
+                "title": d.get("title"),
+                "url": f"https://wiki.yandex.ru/{d.get('slug', '')}",
+            }],
+            "note": "Yandex Wiki API does not support full-text search. Exact slug match only.",
+        }, ensure_ascii=False, indent=2)
+    return json.dumps({
+        "query": query,
+        "count": 0,
+        "pages": [],
+        "note": "Page not found. Yandex Wiki API does not support full-text search — only exact slug lookups.",
+    }, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
@@ -418,116 +473,384 @@ def wiki_delete_page(page_id: int) -> str:
     return _err(result, f"wiki_delete_page id={page_id}")
 
 
-# ─── Comments ─────────────────────────────────────────────────────────────────
+# ─── Attachments (files) ─────────────────────────────────────────────────────
 
-@mcp.tool()
-def wiki_get_comments(page_id: int) -> str:
-    """
-    Get all comments on a Yandex Wiki page.
-
-    Args:
-        page_id: Numeric page ID
-
-    Returns:
-        List of comments with author, text, date
-    """
-    result = _req("GET", f"/pages/{page_id}/comments")
-    if result["status"] == 200:
-        d = result["data"]
-        comments = d if isinstance(d, list) else d.get("comments", d.get("items", []))
-        items = [
-            {
-                "id": c.get("id"),
-                "text": c.get("text"),
-                "author": c.get("author") or c.get("createdBy"),
-                "created_at": c.get("createdAt") or c.get("created_at"),
-            }
-            for c in (comments if isinstance(comments, list) else [])
-        ]
-        return json.dumps({"page_id": page_id, "count": len(items), "comments": items}, ensure_ascii=False, indent=2)
-    return _err(result, f"wiki_get_comments id={page_id}")
+def _attachment_item(a: dict) -> dict:
+    user = a.get("user", {})
+    return {
+        "id": a.get("id"),
+        "name": a.get("name"),
+        "download_url": a.get("download_url"),
+        "size": a.get("size"),
+        "mimetype": a.get("mimetype"),
+        "description": a.get("description"),
+        "has_preview": a.get("has_preview"),
+        "check_status": a.get("check_status"),
+        "created_at": a.get("created_at"),
+        "author": user.get("display_name") or user.get("username"),
+    }
 
 
 @mcp.tool()
-def wiki_add_comment(page_id: int, text: str) -> str:
+def wiki_get_attachments(page_id: int, order_by: str = "created_at", order_direction: str = "desc") -> str:
     """
-    Add a comment to a Yandex Wiki page.
+    List files attached to a Yandex Wiki page with full metadata.
 
     Args:
         page_id: Numeric page ID
-        text: Comment text (Markdown supported)
+        order_by: Sort field — "name", "size", or "created_at" (default)
+        order_direction: Sort direction — "asc" or "desc" (default)
 
     Returns:
-        Created comment data
+        List of attachments with id, name, download_url, size, mimetype
     """
-    result = _req("POST", f"/pages/{page_id}/comments", json={"text": text})
-    if result["status"] == 200:
+    params = {"order_by": order_by, "order_direction": order_direction, "page_size": 100}
+    all_results = []
+    cursor = None
+
+    while True:
+        if cursor:
+            params["cursor"] = cursor
+        result = _req("GET", f"/pages/{page_id}/attachments", params=params)
+        if result["status"] != 200:
+            return _err(result, f"wiki_get_attachments id={page_id}")
         d = result["data"]
-        return json.dumps({
-            "success": True,
-            "id": d.get("id"),
-            "text": d.get("text", text),
-            "author": d.get("author") or d.get("createdBy"),
-        }, ensure_ascii=False, indent=2)
-    return _err(result, f"wiki_add_comment id={page_id}")
+        attachments = d.get("results", [])
+        all_results.extend([_attachment_item(a) for a in attachments])
+        cursor = d.get("next_cursor")
+        if not cursor or len(all_results) >= 500:
+            break
 
-
-# ─── Files / Attachments ──────────────────────────────────────────────────────
-
-@mcp.tool()
-def wiki_get_files(page_id: int) -> str:
-    """
-    List files attached to a Yandex Wiki page.
-
-    Args:
-        page_id: Numeric page ID
-
-    Returns:
-        List of files with name, url, size
-    """
-    result = _req("GET", f"/pages/{page_id}/files")
-    if result["status"] == 200:
-        d = result["data"]
-        files = d if isinstance(d, list) else d.get("files", d.get("items", []))
-        items = [
-            {
-                "name": f.get("name"),
-                "url": f.get("url") or f.get("downloadUrl"),
-                "size": f.get("size"),
-                "created_at": f.get("createdAt"),
-            }
-            for f in (files if isinstance(files, list) else [])
-        ]
-        return json.dumps({"page_id": page_id, "count": len(items), "files": items}, ensure_ascii=False, indent=2)
-    return _err(result, f"wiki_get_files id={page_id}")
+    return json.dumps({
+        "page_id": page_id,
+        "count": len(all_results),
+        "attachments": all_results,
+    }, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
 def wiki_upload_file(page_id: int, file_path: str) -> str:
     """
-    Upload a file attachment to a Yandex Wiki page.
+    Upload a local file to a Yandex Wiki page as an attachment.
+    Handles the full upload session flow: create session → upload parts → finish → attach.
 
     Args:
-        page_id: Numeric page ID
+        page_id: Numeric page ID to attach the file to
         file_path: Absolute path to the local file to upload
 
     Returns:
-        Uploaded file metadata with download URL
+        Uploaded attachment metadata with download URL
     """
     try:
-        with open(file_path, "rb") as f:
-            file_name = os.path.basename(file_path)
-            result = _req("POST", f"/pages/{page_id}/files", files={"file": (file_name, f)})
-        if result["status"] == 200:
-            d = result["data"]
-            return json.dumps({
-                "success": True,
-                "name": d.get("name", file_name),
-                "url": d.get("url") or d.get("downloadUrl"),
-            }, ensure_ascii=False, indent=2)
-        return _err(result, f"wiki_upload_file id={page_id}")
+        file_size = os.path.getsize(file_path)
+        file_name = os.path.basename(file_path)
     except FileNotFoundError:
         return json.dumps({"error": f"File not found: {file_path}"}, ensure_ascii=False)
+
+    # Step 1: Create upload session
+    session_result = _req("POST", "/upload_sessions", json={"file_name": file_name, "file_size": file_size})
+    if session_result["status"] != 200:
+        return _err(session_result, "Failed to create upload session")
+    session_id = session_result["data"].get("session_id")
+    if not session_id:
+        return json.dumps({"error": "No session_id returned", "data": session_result["data"]}, ensure_ascii=False)
+
+    # Step 2: Upload file in chunks
+    try:
+        with open(file_path, "rb") as f:
+            part_number = 1
+            while True:
+                chunk = f.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                url = f"{WIKI_API}/upload_sessions/{session_id}/upload_part"
+                resp = requests.put(
+                    url,
+                    headers={**_headers(), "Content-Type": "application/octet-stream"},
+                    params={"part_number": part_number},
+                    data=chunk,
+                    timeout=120,
+                )
+                if resp.status_code != 200:
+                    return json.dumps({
+                        "error": f"Upload part {part_number} failed",
+                        "status": resp.status_code,
+                        "detail": resp.text[:500],
+                    }, ensure_ascii=False)
+                part_number += 1
+    except Exception as e:
+        return json.dumps({"error": f"File read/upload error: {e}"}, ensure_ascii=False)
+
+    # Step 3: Finish upload session
+    finish_result = _req("POST", f"/upload_sessions/{session_id}/finish")
+    if finish_result["status"] != 200:
+        return _err(finish_result, "Failed to finish upload session")
+
+    # Step 4: Attach file to page
+    attach_result = _req("POST", f"/pages/{page_id}/attachments", json={"upload_sessions": [session_id]})
+    if attach_result["status"] != 200:
+        return _err(attach_result, f"Failed to attach file to page {page_id}")
+
+    results = attach_result["data"].get("results", [])
+    if results:
+        a = results[0]
+        return json.dumps({
+            "success": True,
+            "id": a.get("id"),
+            "name": a.get("name"),
+            "download_url": a.get("download_url"),
+            "size": a.get("size"),
+            "mimetype": a.get("mimetype"),
+        }, ensure_ascii=False, indent=2)
+    return json.dumps({"success": True, "message": "File attached", "session_id": session_id}, ensure_ascii=False)
+
+
+@mcp.tool()
+def wiki_download_file(page_id: int, file_id: int, save_path: str) -> str:
+    """
+    Download an attached file from a Yandex Wiki page and save it locally.
+
+    Args:
+        page_id: Numeric page ID where the file is attached
+        file_id: Numeric file ID (from wiki_get_attachments)
+        save_path: Absolute local path where the file should be saved
+
+    Returns:
+        Success status with saved file path and size
+    """
+    resp = _req_raw("GET", f"/pages/{page_id}/attachments/{file_id}/download")
+    if isinstance(resp, dict):
+        return _err(resp, f"wiki_download_file page={page_id} file={file_id}")
+    if resp.status_code != 200:
+        return json.dumps({
+            "error": f"Download failed with status {resp.status_code}",
+            "detail": resp.text[:500] if hasattr(resp, "text") else "",
+        }, ensure_ascii=False)
+
+    try:
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        total = 0
+        with open(save_path, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=8192):
+                f.write(chunk)
+                total += len(chunk)
+        return json.dumps({
+            "success": True,
+            "saved_to": save_path,
+            "size_bytes": total,
+        }, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"Failed to save file: {e}"}, ensure_ascii=False)
+
+
+@mcp.tool()
+def wiki_download_file_by_url(slug: str, filename: str, save_path: str) -> str:
+    """
+    Download an attached file by page slug and filename, and save it locally.
+    Works even if the page was moved (follows redirects).
+
+    Args:
+        slug: Page slug, e.g. "homepage/section/page-name"
+        filename: Name of the attached file, e.g. "document.pdf"
+        save_path: Absolute local path where the file should be saved
+
+    Returns:
+        Success status with saved file path and size
+    """
+    url_param = f"{slug}/.files/{filename}"
+    resp = _req_raw("GET", "/pages/attachments/download_by_url", params={"url": url_param, "download": "true"})
+    if isinstance(resp, dict):
+        return _err(resp, f"wiki_download_file_by_url slug={slug} file={filename}")
+    if resp.status_code != 200:
+        return json.dumps({
+            "error": f"Download failed with status {resp.status_code}",
+            "detail": resp.text[:500] if hasattr(resp, "text") else "",
+        }, ensure_ascii=False)
+
+    try:
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        total = 0
+        with open(save_path, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=8192):
+                f.write(chunk)
+                total += len(chunk)
+        return json.dumps({
+            "success": True,
+            "saved_to": save_path,
+            "size_bytes": total,
+        }, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"error": f"Failed to save file: {e}"}, ensure_ascii=False)
+
+
+@mcp.tool()
+def wiki_delete_file(page_id: int, file_id: int) -> str:
+    """
+    Delete an attached file from a Yandex Wiki page.
+
+    Args:
+        page_id: Numeric page ID
+        file_id: Numeric file ID to delete (from wiki_get_attachments)
+
+    Returns:
+        Success status
+    """
+    result = _req("DELETE", f"/pages/{page_id}/attachments/{file_id}")
+    if result["status"] in (200, 204):
+        return json.dumps({"success": True, "message": f"File {file_id} deleted from page {page_id}"}, ensure_ascii=False)
+    return _err(result, f"wiki_delete_file page={page_id} file={file_id}")
+
+
+# ─── Comments ─────────────────────────────────────────────────────────────────
+
+def _comment_item(c: dict) -> dict:
+    author = c.get("author", {})
+    return {
+        "id": c.get("id"),
+        "body": c.get("body"),
+        "inline_text": c.get("inline_text"),
+        "parent_id": c.get("parent_id"),
+        "thread_id": c.get("thread_id"),
+        "author": author.get("display_name") or author.get("username"),
+        "created_at": c.get("created_at"),
+        "is_deleted": c.get("is_deleted"),
+        "resolve_status": c.get("resolve_status"),
+    }
+
+
+@mcp.tool()
+def wiki_get_comments(page_id: int, status_filter: str = None, order_direction: str = "desc") -> str:
+    """
+    Get all comments on a Yandex Wiki page with threading info.
+
+    Args:
+        page_id: Numeric page ID
+        status_filter: Filter by status — "resolved", "unresolved", or None for all
+        order_direction: Sort direction — "asc" or "desc" (default, newest first)
+
+    Returns:
+        List of comments with body, author, thread info, reactions
+    """
+    params = {"order_by": "created_at", "order_direction": order_direction, "page_size": 100}
+    if status_filter in ("resolved", "unresolved"):
+        params["status_filter"] = status_filter
+
+    all_results = []
+    cursor = None
+
+    while True:
+        if cursor:
+            params["cursor"] = cursor
+        result = _req("GET", f"/pages/{page_id}/comments", params=params)
+        if result["status"] != 200:
+            return _err(result, f"wiki_get_comments id={page_id}")
+        d = result["data"]
+        comments = d.get("results", [])
+        for c in comments:
+            item = _comment_item(c)
+            thread_info = c.get("thread_info")
+            if thread_info:
+                item["thread_replies"] = thread_info.get("total_posts", 0)
+            all_results.append(item)
+        cursor = d.get("next_cursor")
+        if not cursor or len(all_results) >= 500:
+            break
+
+    return json.dumps({
+        "page_id": page_id,
+        "count": len(all_results),
+        "comments": all_results,
+    }, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def wiki_add_comment(page_id: int, body: str, parent_id: int = None, thread_id: int = None) -> str:
+    """
+    Add a comment to a Yandex Wiki page. Can also reply to an existing comment thread.
+
+    Args:
+        page_id: Numeric page ID
+        body: Comment text (Markdown supported)
+        parent_id: ID of the parent comment to reply to (optional)
+        thread_id: Thread ID to add a reply to (optional)
+
+    Returns:
+        Created comment data with ID
+    """
+    payload: dict = {"body": body}
+    if parent_id is not None:
+        payload["parent_id"] = parent_id
+    if thread_id is not None:
+        payload["thread_id"] = thread_id
+
+    result = _req("POST", f"/pages/{page_id}/comments", json=payload)
+    if result["status"] == 200:
+        d = result["data"]
+        return json.dumps({
+            "success": True,
+            **_comment_item(d),
+        }, ensure_ascii=False, indent=2)
+    return _err(result, f"wiki_add_comment id={page_id}")
+
+
+@mcp.tool()
+def wiki_get_comment_thread(page_id: int, comment_id: int) -> str:
+    """
+    Get all replies in a comment thread on a Yandex Wiki page.
+
+    Args:
+        page_id: Numeric page ID
+        comment_id: ID of the root comment of the thread
+
+    Returns:
+        List of comments in the thread
+    """
+    params = {"page_size": 50}
+    all_results = []
+    cursor = None
+
+    while True:
+        if cursor:
+            params["cursor"] = cursor
+        result = _req("GET", f"/pages/{page_id}/comments/{comment_id}/thread", params=params)
+        if result["status"] != 200:
+            return _err(result, f"wiki_get_comment_thread page={page_id} comment={comment_id}")
+        d = result["data"]
+        comments = d.get("results", [])
+        all_results.extend([_comment_item(c) for c in comments])
+        cursor = d.get("next_cursor")
+        if not cursor or len(all_results) >= 200:
+            break
+
+    return json.dumps({
+        "page_id": page_id,
+        "comment_id": comment_id,
+        "count": len(all_results),
+        "thread": all_results,
+    }, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def wiki_delete_comment(page_id: int, comment_id: int) -> str:
+    """
+    Delete a comment from a Yandex Wiki page.
+
+    Args:
+        page_id: Numeric page ID
+        comment_id: Numeric comment ID to delete
+
+    Returns:
+        Success status with remaining comments count
+    """
+    result = _req("DELETE", f"/pages/{page_id}/comments/{comment_id}")
+    if result["status"] == 200:
+        d = result["data"]
+        return json.dumps({
+            "success": True,
+            "message": f"Comment {comment_id} deleted",
+            "comments_count": d.get("comments_count") if isinstance(d, dict) else None,
+        }, ensure_ascii=False, indent=2)
+    return _err(result, f"wiki_delete_comment page={page_id} comment={comment_id}")
 
 
 # ─── Watchers ─────────────────────────────────────────────────────────────────

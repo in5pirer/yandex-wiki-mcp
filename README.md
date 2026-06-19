@@ -1,8 +1,8 @@
 # yandex-wiki-mcp
 
-MCP-сервер для работы с [Yandex Wiki API](https://wiki.yandex.ru/). Позволяет ИИ-ассистентам (Cursor, Claude Desktop и др.) создавать, читать, редактировать страницы, управлять комментариями, файлами и динамическими таблицами.
+MCP-сервер для работы с [Yandex Wiki API](https://yandex.ru/support/wiki/api-ref/). Позволяет ИИ-ассистентам (Cursor, Claude Desktop и др.) создавать, читать, редактировать страницы, управлять комментариями, файлами и динамическими таблицами.
 
-## Инструменты — 23 штуки
+## Инструменты — 29 штук
 
 ### Чтение страниц
 
@@ -11,9 +11,10 @@ MCP-сервер для работы с [Yandex Wiki API](https://wiki.yandex.ru
 | `wiki_navigate` | Проверить существование страницы по slug, получить ID |
 | `wiki_get_page` | Метаданные страницы по slug |
 | `wiki_get_page_by_id` | Метаданные страницы по числовому ID |
-| `wiki_get_page_content` | Markdown-содержимое страницы (только для legacy-страниц) |
-| `wiki_list_subpages` | Список дочерних страниц по slug родителя |
-| `wiki_search_pages` | Поиск страниц по тексту или заголовку |
+| `wiki_get_page_content` | Содержимое страницы через `?fields=content` — работает для wysiwyg и legacy |
+| `wiki_get_descendants` | Список всех подстраниц (потомков) по ID страницы |
+| `wiki_get_descendants_by_slug` | Список всех подстраниц по slug страницы |
+| `wiki_search_pages` | Поиск страницы по точному slug (full-text поиск API не поддерживает) |
 | `wiki_get_page_history` | История правок страницы |
 
 ### Редактирование страниц
@@ -27,19 +28,29 @@ MCP-сервер для работы с [Yandex Wiki API](https://wiki.yandex.ru
 | `wiki_copy_page` | Скопировать страницу |
 | `wiki_delete_page` | Удалить страницу |
 
+### Файлы (вложения)
+
+| Инструмент | Описание |
+|---|---|
+| `wiki_get_attachments` | Список файлов, прикреплённых к странице (с метаданными) |
+| `wiki_upload_file` | Загрузить файл как вложение (через Upload Sessions API) |
+| `wiki_download_file` | Скачать прикреплённый файл по ID |
+| `wiki_download_file_by_url` | Скачать файл по slug страницы и имени файла |
+| `wiki_delete_file` | Удалить прикреплённый файл |
+
 ### Комментарии
 
 | Инструмент | Описание |
 |---|---|
-| `wiki_get_comments` | Список всех комментариев на странице |
-| `wiki_add_comment` | Добавить комментарий к странице |
+| `wiki_get_comments` | Список комментариев с фильтрацией и сортировкой |
+| `wiki_add_comment` | Добавить комментарий (с поддержкой ответов в треды) |
+| `wiki_get_comment_thread` | Получить ветку (тред) комментариев |
+| `wiki_delete_comment` | Удалить комментарий |
 
-### Файлы и подписчики
+### Подписчики
 
 | Инструмент | Описание |
 |---|---|
-| `wiki_get_files` | Список файлов, прикреплённых к странице |
-| `wiki_upload_file` | Загрузить файл как вложение к странице |
 | `wiki_get_watchers` | Список пользователей, подписанных на страницу |
 
 ### Динамические таблицы (Грид)
@@ -98,11 +109,43 @@ YANDEX_WIKI_ORG_TYPE=cloud   # cloud или 360
 
 > После изменения `server.py` необходимо перезапустить Cursor.
 
+## Что нового (v0.3.0)
+
+### Чтение контента WYSIWYG-страниц
+- `wiki_get_page_content` теперь использует `GET /pages/{id}?fields=content` вместо `/pages/{id}/content`
+- Работает для обоих типов страниц: wysiwyg и legacy
+
+### wiki_search_pages — честное поведение
+- Ранее функция падала с ошибкой 400 (API требует `slug`, параметр `search` не существует)
+- Теперь явно документировано: Yandex Wiki API не предоставляет full-text поиск
+- Функция выполняет поиск по точному slug; для просмотра раздела используйте `wiki_get_descendants_by_slug`
+
+
+### Дочерние страницы (потомки)
+- `wiki_get_descendants` — получение всех подстраниц по ID (официальный API `/pages/{id}/descendants`)
+- `wiki_get_descendants_by_slug` — то же самое по slug (`/pages/descendants?slug=...`)
+- Автоматическая пагинация до 500 результатов
+- Заменяет старый `wiki_list_subpages` (использовавший обходной путь)
+
+### Файлы (вложения) — полное управление
+- `wiki_get_attachments` — расширенные метаданные (mimetype, preview, check_status, автор)
+- `wiki_upload_file` — загрузка через Upload Sessions API (создание сессии → загрузка чанками → финализация → прикрепление)
+- `wiki_download_file` — скачивание по file_id и сохранение на диск
+- `wiki_download_file_by_url` — скачивание по slug + имя файла (работает даже после перемещения страницы)
+- `wiki_delete_file` — удаление прикреплённого файла
+
+### Комментарии — расширенное управление
+- `wiki_get_comments` — сортировка, фильтрация по статусу (resolved/unresolved), информация о тредах
+- `wiki_add_comment` — поддержка ответов (`parent_id`, `thread_id`)
+- `wiki_get_comment_thread` — получение ветки ответов
+- `wiki_delete_comment` — удаление комментария
+
 ## Известные ограничения
 
 | Проблема | Пояснение |
 |---|---|
-| `wiki_get_page_content` не работает для wysiwyg-страниц | Ограничение Yandex API — используйте `wiki_update_page` для перезаписи |
+| `wiki_search_pages` не поддерживает full-text поиск | Yandex Wiki API не предоставляет эндпоинт поиска по тексту. Используйте `wiki_get_descendants_by_slug` + ручную фильтрацию |
+| Редактирование комментариев | API Яндекс Вики не предоставляет эндпоинт для редактирования комментариев |
 | После изменения кода нужен перезапуск Cursor | Ограничение FastMCP stdio transport |
 
 ## YFM (Yandex Flavored Markdown)
