@@ -406,54 +406,250 @@ def wiki_append_content(page_id: int, content: str, location: str = "bottom") ->
     return _err(result, f"wiki_append_content id={page_id}")
 
 
+def _clone_page_sync(page_id: int, target_slug: str, title: str = None,
+                      poll_timeout: float = 25.0, poll_interval: float = 1.0) -> dict:
+    """
+    Clone a page via the real Yandex Wiki API (POST /pages/{id}/clone + poll
+    /operations/clone/{task_id}) and wait for the async operation to finish.
+
+    IMPORTANT: the API field is "target", not "slug" — using "slug" is silently
+    ignored by the API (no validation error, no effect), which is exactly the
+    bug this rewrite fixes.
+
+    Returns a dict: {"ok": bool, "id": int|None, "slug": str|None, "error": str|None}
+    """
+    body: dict = {"target": target_slug}
+    if title:
+        body["title"] = title
+    result = _req("POST", f"/pages/{page_id}/clone", json=body)
+    if result["status"] != 200:
+        return {"ok": False, "id": None, "slug": None, "error": _err(result, f"clone id={page_id}")}
+
+    data = result["data"] if isinstance(result["data"], dict) else {}
+    task_id = (data.get("operation") or {}).get("id")
+    if not task_id:
+        return {"ok": False, "id": None, "slug": None,
+                "error": f"No operation id in clone response for page {page_id}: {data}"}
+
+    deadline = time.time() + poll_timeout
+    while time.time() < deadline:
+        op = _req("GET", f"/operations/clone/{task_id}")
+        if op["status"] != 200:
+            return {"ok": False, "id": None, "slug": None,
+                    "error": _err(op, f"clone status task_id={task_id}")}
+        op_data = op["data"] if isinstance(op["data"], dict) else {}
+        status = op_data.get("status")
+        if status == "success":
+            page = (op_data.get("result") or {}).get("page") or {}
+            return {"ok": True, "id": page.get("id"), "slug": page.get("slug"), "error": None}
+        if status == "failed":
+            return {"ok": False, "id": None, "slug": None,
+                    "error": f"Clone operation failed for page {page_id} -> {target_slug}: {op_data}"}
+        time.sleep(poll_interval)
+
+    return {"ok": False, "id": None, "slug": None,
+            "error": f"Clone operation timed out after {poll_timeout}s for page {page_id} -> {target_slug}"}
+
+
+@mcp.tool()
+def wiki_copy_page(page_id: int, new_slug: str, title: str = None) -> str:
+    """
+    Copy a Yandex Wiki page to a new location (real async clone, polled to completion).
+
+    The copy gets a NEW page_id. Comments and edit history are NOT carried over —
+    only current title/content. Fails with an error if new_slug is already taken
+    (SLUG_OCCUPIED) instead of silently doing nothing.
+
+    Args:
+        page_id: Numeric ID of the source page
+        new_slug: Target path for the copy, e.g. "homepage/copy-of-page"
+        title: Optional new title for the copy (default: keep source title)
+
+    Returns:
+        New page metadata with ID, or an error if cloning failed/timed out
+    """
+    r = _clone_page_sync(page_id, new_slug, title=title)
+    if r["ok"]:
+        return json.dumps({
+            "success": True,
+            "source_id": page_id,
+            "id": r["id"],
+            "slug": r["slug"],
+            "url": f"https://wiki.yandex.ru/{r['slug']}",
+        }, ensure_ascii=False, indent=2)
+    return json.dumps({"success": False, "error": r["error"], "context": f"wiki_copy_page id={page_id}"},
+                       ensure_ascii=False, indent=2)
+
+
 @mcp.tool()
 def wiki_move_page(page_id: int, new_slug: str) -> str:
     """
-    Move or rename a Yandex Wiki page by changing its slug.
+    Move or rename a single Yandex Wiki page (no children) to a new slug.
+
+    LIMITATION (Yandex Wiki public API, verified 2026-07-24): the API has no
+    real "move"/"rename" endpoint — POST /pages/{id} only accepts
+    title/content/redirect, "slug" in that body is silently ignored. The only
+    way to relocate content via API is clone (copy to new address, new page_id)
+    + delete the original. This function does exactly that, honestly:
+
+      1. Clone the page to new_slug and poll until the clone actually succeeds.
+      2. Only if the clone succeeded, delete the original page_id.
+      3. If cloning fails for any reason, the original is left untouched and
+         an error is returned — nothing is ever deleted on a failed clone.
+
+    Consequences you must know: the page gets a NEW page_id (old links/bookmarks
+    to the numeric id break), and comments + edit history are NOT preserved
+    (only current title/content transfer). If you need the real Wiki id/history
+    preserved, use the "Move page" action in the Wiki web UI instead.
+
+    Refuses to run if the page currently has descendants (children would be
+    orphaned) — use wiki_move_subtree for pages with children.
 
     Args:
         page_id: Numeric page ID to move
         new_slug: New path for the page, e.g. "homepage/new-section/page-name"
 
     Returns:
-        Updated page metadata
+        New page metadata (new id + slug) on success, or a clear error — never
+        a false-positive success.
     """
-    body = {"slug": new_slug}
-    result = _req("POST", f"/pages/{page_id}", json=body)
-    if result["status"] == 200:
-        d = result["data"]
+    desc = _req("GET", f"/pages/{page_id}/descendants", params={"page_size": 1})
+    if desc["status"] == 200 and isinstance(desc["data"], dict) and desc["data"].get("results"):
         return json.dumps({
-            "success": True,
-            "id": d.get("id"),
-            "slug": d.get("slug"),
-            "url": f"https://wiki.yandex.ru/{d.get('slug', '')}",
+            "success": False,
+            "error": "Page has descendants; moving it alone would orphan them.",
+            "hint": "Use wiki_move_subtree(old_prefix=<current slug>, new_prefix=new_slug) instead.",
         }, ensure_ascii=False, indent=2)
-    return _err(result, f"wiki_move_page id={page_id}")
+
+    r = _clone_page_sync(page_id, new_slug)
+    if not r["ok"]:
+        return json.dumps({"success": False, "error": r["error"], "context": f"wiki_move_page id={page_id}"},
+                           ensure_ascii=False, indent=2)
+
+    del_result = _req("DELETE", f"/pages/{page_id}")
+    if del_result["status"] not in (200, 204):
+        return json.dumps({
+            "success": False,
+            "error": "Clone succeeded but deleting the original failed — you now have BOTH pages, please clean up manually.",
+            "new_id": r["id"],
+            "new_slug": r["slug"],
+            "old_id_not_deleted": page_id,
+            "delete_error": _err(del_result, f"delete id={page_id}"),
+        }, ensure_ascii=False, indent=2)
+
+    return json.dumps({
+        "success": True,
+        "old_id": page_id,
+        "new_id": r["id"],
+        "slug": r["slug"],
+        "url": f"https://wiki.yandex.ru/{r['slug']}",
+        "note": "Moved via clone+delete: page_id changed, comments/history were not carried over.",
+    }, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
-def wiki_copy_page(page_id: int, new_slug: str) -> str:
+def wiki_move_subtree(old_prefix: str, new_prefix: str, dry_run: bool = True) -> str:
     """
-    Copy a Yandex Wiki page to a new location.
+    Move a page AND ALL of its descendants from one slug prefix to another.
+    This is the real building block for reorganizing a Wiki section, since the
+    API has no true move (see wiki_move_page docstring for why).
+
+    Safety model (all-or-nothing on the destructive part):
+      1. Resolve old_prefix to a page_id, fetch it plus every descendant
+         (include_self=True).
+      2. Compute new_slug for each page by replacing the old_prefix with
+         new_prefix (preserving the relative sub-path).
+      3. Clone EVERY page to its new_slug first. If ANY clone fails, STOP:
+         nothing is deleted, and any already-created clones are rolled back
+         (deleted) automatically so you are left exactly where you started.
+      4. Only if ALL clones succeeded, delete ALL original pages.
+      5. Returns the full old_id -> new_id/new_slug mapping.
+
+    Consequences: every moved page gets a NEW page_id; comments and edit
+    history are not preserved (current title/content only). Run with
+    dry_run=True first (default) to preview the exact mapping with zero writes.
 
     Args:
-        page_id: Numeric ID of the source page
-        new_slug: Target path for the copy, e.g. "homepage/copy-of-page"
+        old_prefix: Current slug of the subtree root, e.g. "homepage/a/old-name"
+        new_prefix: Target slug for the subtree root, e.g. "homepage/b/new-name"
+        dry_run: If True (default), only compute and return the planned mapping —
+                 no clone/delete calls are made at all.
 
     Returns:
-        New page metadata with ID
+        Planned or executed old->new mapping, and a summary of what happened.
     """
-    body = {"slug": new_slug}
-    result = _req("POST", f"/pages/{page_id}/clone", json=body)
-    if result["status"] == 200:
-        d = result["data"]
+    root = _req("GET", "/pages", params={"slug": old_prefix})
+    if root["status"] != 200:
+        return _err(root, f"wiki_move_subtree old_prefix={old_prefix}")
+    root_id = root["data"].get("id")
+
+    all_pages = []
+    cursor = None
+    params = {"include_self": "true", "page_size": 100}
+    while True:
+        if cursor:
+            params["cursor"] = cursor
+        d_result = _req("GET", f"/pages/{root_id}/descendants", params=params)
+        if d_result["status"] != 200:
+            return _err(d_result, f"wiki_move_subtree descendants of {old_prefix}")
+        d = d_result["data"]
+        all_pages.extend(d.get("results", []))
+        cursor = d.get("next_cursor")
+        if not cursor or len(all_pages) >= 1000:
+            break
+
+    plan = []
+    for p in all_pages:
+        slug = p["slug"]
+        if not (slug == old_prefix or slug.startswith(old_prefix + "/")):
+            continue
+        suffix = slug[len(old_prefix):]
+        plan.append({"old_id": p["id"], "old_slug": slug, "new_slug": new_prefix + suffix})
+
+    if dry_run:
         return json.dumps({
-            "success": True,
-            "id": d.get("id"),
-            "slug": d.get("slug"),
-            "url": f"https://wiki.yandex.ru/{d.get('slug', '')}",
+            "dry_run": True,
+            "old_prefix": old_prefix,
+            "new_prefix": new_prefix,
+            "page_count": len(plan),
+            "plan": plan,
         }, ensure_ascii=False, indent=2)
-    return _err(result, f"wiki_copy_page id={page_id}")
+
+    done = []
+    for item in plan:
+        r = _clone_page_sync(item["old_id"], item["new_slug"])
+        if not r["ok"]:
+            rollback_errors = []
+            for created in done:
+                rb = _req("DELETE", f"/pages/{created['new_id']}")
+                if rb["status"] not in (200, 204):
+                    rollback_errors.append({"new_id": created["new_id"], "error": rb["data"]})
+            return json.dumps({
+                "success": False,
+                "error": f"Clone failed for {item['old_slug']} -> {item['new_slug']}: {r['error']}",
+                "rolled_back_clones": len(done) - len(rollback_errors),
+                "rollback_errors": rollback_errors,
+                "note": "No original pages were touched — safe to retry.",
+            }, ensure_ascii=False, indent=2)
+        done.append({"old_id": item["old_id"], "old_slug": item["old_slug"],
+                     "new_id": r["id"], "new_slug": r["slug"]})
+
+    delete_errors = []
+    for item in done:
+        del_result = _req("DELETE", f"/pages/{item['old_id']}")
+        if del_result["status"] not in (200, 204):
+            delete_errors.append({"old_id": item["old_id"], "old_slug": item["old_slug"],
+                                   "error": del_result["data"]})
+
+    return json.dumps({
+        "success": len(delete_errors) == 0,
+        "old_prefix": old_prefix,
+        "new_prefix": new_prefix,
+        "page_count": len(done),
+        "mapping": done,
+        "delete_errors": delete_errors or None,
+        "note": "Moved via clone+delete: page_ids changed, comments/history were not carried over.",
+    }, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
